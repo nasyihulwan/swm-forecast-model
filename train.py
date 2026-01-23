@@ -31,16 +31,16 @@ app.add_middleware(
 # HELPER FUNCTIONS
 # ============================================================================
 
-def detect_data_type(df:  pd.DataFrame) -> str:
+def detect_data_type(df: pd.DataFrame) -> str:
     """
     Detect apakah data bulanan atau harian berdasarkan format tanggal
-    Monthly:  YYYY-MM (e.g., 2026-01)
+    Monthly: YYYY-MM (e.g., 2026-01)
     Daily: YYYY-MM-DD (e.g., 2025-12-11)
     
-    Returns:  'monthly' atau 'daily'
+    Returns: 'monthly' atau 'daily'
     """
     # Ambil kolom pertama (date column)
-    date_col = df.iloc[: , 0]
+    date_col = df.iloc[:, 0]
     
     # Skip header, ambil row pertama dengan data
     first_date = str(date_col.iloc[0]).strip()
@@ -52,7 +52,7 @@ def detect_data_type(df:  pd.DataFrame) -> str:
     # YYYY-MM pattern (bulanan)
     elif re.match(r'^\d{4}-\d{2}$', first_date):
         return 'monthly'
-    else:  
+    else:
         raise ValueError(
             f"Invalid date format: '{first_date}'. "
             f"Expected YYYY-MM (monthly) or YYYY-MM-DD (daily)"
@@ -61,7 +61,7 @@ def detect_data_type(df:  pd.DataFrame) -> str:
 
 def validate_columns(df: pd.DataFrame):
     """
-    Validasi bahwa file punya 2 kolom:  date, total_m3
+    Validasi bahwa file punya 2 kolom: date, total_m3
     """
     if len(df.columns) != 2:
         raise ValueError(
@@ -69,7 +69,7 @@ def validate_columns(df: pd.DataFrame):
         )
     
     # Rename untuk standarisasi
-    df. columns = ['date', 'total_m3']
+    df.columns = ['date', 'total_m3']
     
     return df
 
@@ -80,7 +80,7 @@ def preprocess_monthly_data(df: pd.DataFrame) -> pd.DataFrame:
     Input: date (YYYY-MM), total_m3
     Output: ds (datetime), y (liters)
     """
-    df = validate_columns(df. copy())
+    df = validate_columns(df.copy())
     
     # Convert to datetime (auto parse YYYY-MM)
     df['ds'] = pd.to_datetime(df['date'], format='%Y-%m')
@@ -92,7 +92,7 @@ def preprocess_monthly_data(df: pd.DataFrame) -> pd.DataFrame:
     df = df.dropna(subset=['y'])
     
     # Sort by date
-    df = df. sort_values('ds').reset_index(drop=True)
+    df = df.sort_values('ds').reset_index(drop=True)
     
     print(f"   📅 Date range: {df['ds'].min().date()} to {df['ds'].max().date()}")
     print(f"   📊 Total volume: {df['y'].sum()/1000:.2f} m³")
@@ -120,7 +120,7 @@ def preprocess_daily_data(df: pd.DataFrame) -> pd.DataFrame:
     # Sort by date
     df = df.sort_values('ds').reset_index(drop=True)
     
-    print(f"   📅 Date range:  {df['ds'].min().date()} to {df['ds'].max().date()}")
+    print(f"   📅 Date range: {df['ds'].min().date()} to {df['ds'].max().date()}")
     print(f"   📊 Total volume: {df['y'].sum()/1000:.2f} m³")
     
     return df[['ds', 'y']]
@@ -170,25 +170,34 @@ def disaggregate_monthly_to_daily(df_monthly: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(daily_data)
 
 
-def train_prophet_model(df_daily:  pd.DataFrame):
+def train_prophet_model(df_daily: pd.DataFrame, data_type: str):
     """
     Train Prophet model dengan data harian
-    Returns:  (model, forecast, metrics)
+    Returns: (model, forecast, metrics)
     """
-    # Train-test split (80:20)
-    train_size = int(len(df_daily) * 0.8)
-    train_data = df_daily[:train_size]. copy()
-    test_data = df_daily[train_size: ].copy()
+    # Train-test split - untuk data sedikit, gunakan split lebih kecil
+    if len(df_daily) < 30:
+        # Jika data kurang dari 30 hari, gunakan semua untuk training
+        train_size = len(df_daily)
+        test_size = 0
+    else:
+        # Gunakan 80:20 split untuk data yang lebih banyak
+        train_size = int(len(df_daily) * 0.8)
+        test_size = len(df_daily) - train_size
+    
+    train_data = df_daily[:train_size].copy()
+    test_data = df_daily[train_size:].copy() if test_size > 0 else pd.DataFrame()
     
     print(f"   🔀 Train/Test split: {len(train_data)}/{len(test_data)} days")
-    print(f"      Train:  {train_data['ds'].min().date()} to {train_data['ds'].max().date()}")
-    print(f"      Test:   {test_data['ds']. min().date() if len(test_data) > 0 else 'N/A'} to {test_data['ds'].max().date() if len(test_data) > 0 else 'N/A'}")
+    print(f"      Train: {train_data['ds'].min().date()} to {train_data['ds'].max().date()}")
+    if len(test_data) > 0:
+        print(f"      Test: {test_data['ds'].min().date()} to {test_data['ds'].max().date()}")
     
     # Initialize Prophet model
     model = Prophet(
         daily_seasonality=True,
         weekly_seasonality=True,
-        yearly_seasonality=False,
+        yearly_seasonality=True if data_type == 'monthly' else False,
         seasonality_mode='additive',
         changepoint_prior_scale=0.05
     )
@@ -199,32 +208,40 @@ def train_prophet_model(df_daily:  pd.DataFrame):
     # Train model
     model.fit(train_data[['ds', 'y', 'is_weekend']])
     
-    # ✅ FIXED: Make future dataframe dari FULL dataset (bukan hanya training)
-    # Hitung berapa hari dari data terakhir FULL dataset
-    last_date_full = df_daily['ds']. max()
-    last_date_train = train_data['ds'].max()
+    # ✅ FIXED: Generate forecast 30 hari KE DEPAN dari data terakhir
+    last_date_full = df_daily['ds'].max()
     
-    # Periods = test data days + 30 days future
-    periods = len(test_data) + 30
+    # Buat future dataframe mulai dari hari berikutnya setelah data terakhir
+    # Periods = 30 hari ke depan
+    periods = 30
     
     print(f"   📅 Generating forecast:")
-    print(f"      Last training data: {last_date_train. date()}")
-    print(f"      Last full data: {last_date_full.date()}")
-    print(f"      Forecast periods: {periods} days (test:  {len(test_data)} + future: 30)")
+    print(f"      Last data date: {last_date_full.date()}")
+    print(f"      Forecast periods: {periods} days into the future")
     
-    # Generate future dates
-    future = model.make_future_dataframe(periods=periods, freq='D')
+    # Generate future dates (mulai dari hari berikutnya)
+    future_dates = pd.date_range(
+        start=last_date_full + timedelta(days=1),
+        periods=periods,
+        freq='D'
+    )
+    
+    future = pd.DataFrame({'ds': future_dates})
     future['is_weekend'] = future['ds'].dt.dayofweek.apply(lambda x: 1 if x >= 5 else 0)
     
     # Predict
     forecast = model.predict(future)
     
-    print(f"   ✅ Forecast generated:  {len(forecast)} rows")
+    print(f"   ✅ Forecast generated: {len(forecast)} rows")
     print(f"      Date range: {forecast['ds'].min().date()} to {forecast['ds'].max().date()}")
     
     # Evaluate on test data
     if len(test_data) > 0:
-        test_forecast = forecast[forecast['ds'].isin(test_data['ds'])].copy()
+        # Untuk evaluasi, buat prediksi pada test period
+        test_future = pd.DataFrame({'ds': test_data['ds']})
+        test_future['is_weekend'] = test_future['ds'].dt.dayofweek.apply(lambda x: 1 if x >= 5 else 0)
+        test_forecast = model.predict(test_future)
+        
         test_evaluation = test_data.merge(test_forecast[['ds', 'yhat']], on='ds')
         
         if len(test_evaluation) > 0:
@@ -234,7 +251,19 @@ def train_prophet_model(df_daily:  pd.DataFrame):
         else:
             mae = rmse = mape = 0
     else:
-        mae = rmse = mape = 0
+        # Tidak ada test data, gunakan training error sebagai estimasi
+        train_future = pd.DataFrame({'ds': train_data['ds']})
+        train_future['is_weekend'] = train_future['ds'].dt.dayofweek.apply(lambda x: 1 if x >= 5 else 0)
+        train_forecast = model.predict(train_future)
+        
+        train_evaluation = train_data.merge(train_forecast[['ds', 'yhat']], on='ds')
+        
+        if len(train_evaluation) > 0:
+            mae = mean_absolute_error(train_evaluation['y'], train_evaluation['yhat'])
+            rmse = np.sqrt(mean_squared_error(train_evaluation['y'], train_evaluation['yhat']))
+            mape = mean_absolute_percentage_error(train_evaluation['y'], train_evaluation['yhat']) * 100
+        else:
+            mae = rmse = mape = 0
     
     metrics = {
         'mae': float(mae),
@@ -246,36 +275,33 @@ def train_prophet_model(df_daily:  pd.DataFrame):
     
     return model, forecast, metrics
 
-def generate_forecast_output(forecast:  pd.DataFrame, df_daily: pd.DataFrame, metrics: dict, data_type: str) -> dict:
+
+def generate_forecast_output(forecast: pd.DataFrame, df_daily: pd.DataFrame, metrics: dict, data_type: str) -> dict:
     """
     Generate output JSON untuk Next.js
     """
     # Ambil tanggal terakhir dari data training
     last_training_date = df_daily['ds'].max()
     
-    # Prediksi 30 hari ke depan (SETELAH tanggal terakhir training)
-    future_predictions = forecast[forecast['ds'] > last_training_date].copy()
+    # Forecast sudah berisi 30 hari ke depan dari last_training_date
+    future_predictions = forecast.copy()
     
-    # Ambil maksimal 30 hari ke depan
-    if len(future_predictions) > 30:
-        future_predictions = future_predictions.head(30)
-    
-    print(f"   📅 Last training date: {last_training_date. date()}")
-    print(f"   📅 Forecast start date: {future_predictions['ds'].min().date() if len(future_predictions) > 0 else 'N/A'}")
-    print(f"   📅 Forecast end date: {future_predictions['ds'].max().date() if len(future_predictions) > 0 else 'N/A'}")
+    print(f"   📅 Last training date: {last_training_date.date()}")
+    print(f"   📅 Forecast start date: {future_predictions['ds'].min().date()}")
+    print(f"   📅 Forecast end date: {future_predictions['ds'].max().date()}")
     print(f"   📊 Total forecast rows: {len(future_predictions)}")
     
-    # Jika tidak ada prediksi (seharusnya tidak mungkin), raise error
-    if len(future_predictions) == 0:
+    # Validasi bahwa forecast dimulai setelah training date
+    if future_predictions['ds'].min() <= last_training_date:
         raise ValueError(
-            f"No future predictions generated.  "
-            f"Last training date: {last_training_date.date()}, "
-            f"Forecast max date: {forecast['ds'].max().date()}"
+            f"Forecast should start after last training date. "
+            f"Last training: {last_training_date.date()}, "
+            f"Forecast start: {future_predictions['ds'].min().date()}"
         )
     
     # Daily forecast
     daily_forecast = future_predictions[['ds', 'yhat', 'yhat_lower', 'yhat_upper']].copy()
-    daily_forecast. columns = ['date', 'volumeInLiters', 'volumeInLiters_lower', 'volumeInLiters_upper']
+    daily_forecast.columns = ['date', 'volumeInLiters', 'volumeInLiters_lower', 'volumeInLiters_upper']
     daily_forecast['date'] = daily_forecast['date'].dt.strftime('%Y-%m-%d')
     
     # Weekly aggregation
@@ -289,7 +315,7 @@ def generate_forecast_output(forecast:  pd.DataFrame, df_daily: pd.DataFrame, me
     
     # Format week range (e.g., "2025-12-01/2025-12-07")
     weekly_forecast['week'] = weekly_forecast['week'].apply(
-        lambda x: f"{x. start_time.strftime('%Y-%m-%d')}/{x.end_time.strftime('%Y-%m-%d')}"
+        lambda x: f"{x.start_time.strftime('%Y-%m-%d')}/{x.end_time.strftime('%Y-%m-%d')}"
     )
     
     # Monthly aggregation
@@ -303,19 +329,19 @@ def generate_forecast_output(forecast:  pd.DataFrame, df_daily: pd.DataFrame, me
     monthly_forecast['month'] = monthly_forecast['month'].astype(str)
     
     return {
-        'daily': daily_forecast. to_dict('records'),
+        'daily': daily_forecast.to_dict('records'),
         'weekly': weekly_forecast.to_dict('records'),
         'monthly': monthly_forecast.to_dict('records'),
         'metadata': {
             'model': 'Prophet',
-            'trained_on': datetime.now().strftime('%Y-%m-%d'),  
-            'last_data_date': last_training_date.strftime('%Y-%m-%d'), 
+            'trained_on': datetime.now().strftime('%Y-%m-%d'),
+            'last_data_date': last_training_date.strftime('%Y-%m-%d'),
             'prediction_date': datetime.now().strftime('%Y-%m-%d'),
             'forecast_start': future_predictions['ds'].min().strftime('%Y-%m-%d'),
-            'forecast_end': future_predictions['ds'].max().strftime('%Y-%m-%d'), 
+            'forecast_end': future_predictions['ds'].max().strftime('%Y-%m-%d'),
             'unit': 'liters',
-            'data_type':  data_type,
-            'evaluation': metrics,
+            'data_type': data_type,
+            'metrics': metrics,
             'note': 'Use Next.js calculateTotalBill(volumeInLiters, settings) for cost calculation'
         }
     }
@@ -335,7 +361,7 @@ async def root():
             "health": "GET /health - Health check"
         },
         "templates": {
-            "monthly":  "date (YYYY-MM), total_m3\n2026-01, 11.3",
+            "monthly": "date (YYYY-MM), total_m3\n2026-01, 11.3",
             "daily": "date (YYYY-MM-DD), total_m3\n2025-12-11, 11.3"
         }
     }
@@ -350,7 +376,7 @@ async def health_check():
 
 
 @app.post("/api/train")
-async def train_model(file: UploadFile = File(... )):
+async def train_model(file: UploadFile = File(...)):
     """
     Main training endpoint
     
@@ -358,7 +384,7 @@ async def train_model(file: UploadFile = File(... )):
     - Monthly: date (YYYY-MM), total_m3
     - Daily: date (YYYY-MM-DD), total_m3
     
-    Example monthly:  
+    Example monthly:
     date, total_m3
     2026-01, 11.3
     2026-02, 15.5
@@ -368,7 +394,7 @@ async def train_model(file: UploadFile = File(... )):
     2025-12-11, 0.5
     2025-12-12, 0.8
     """
-    try: 
+    try:
         print("\n" + "="*60)
         print("📥 Receiving file:", file.filename)
         print("="*60)
@@ -377,16 +403,16 @@ async def train_model(file: UploadFile = File(... )):
         contents = await file.read()
         df_raw = pd.read_excel(io.BytesIO(contents))
         
-        print(f"✅ File loaded:  {len(df_raw)} rows, {len(df_raw.columns)} columns")
+        print(f"✅ File loaded: {len(df_raw)} rows, {len(df_raw.columns)} columns")
         
         # 2. Detect data type
         data_type = detect_data_type(df_raw)
-        print(f"📊 Data type detected: {data_type. upper()}")
+        print(f"📊 Data type detected: {data_type.upper()}")
         
         # 3. Preprocess based on data type
         if data_type == 'monthly':
             df_processed = preprocess_monthly_data(df_raw)
-            print(f"✅ Monthly data processed:  {len(df_processed)} months")
+            print(f"✅ Monthly data processed: {len(df_processed)} months")
             
             # Disaggregate to daily
             print("🔄 Disaggregating to daily data...")
@@ -401,11 +427,11 @@ async def train_model(file: UploadFile = File(... )):
         
         # 4. Train Prophet model
         print("\n🤖 Training Prophet model...")
-        model, forecast, metrics = train_prophet_model(df_daily)
+        model, forecast, metrics = train_prophet_model(df_daily, data_type)
         print("✅ Model training completed!")
         
         print(f"\n📊 Evaluation Metrics:")
-        print(f"   - MAE:   {metrics['mae']:.2f} liters/day")
+        print(f"   - MAE: {metrics['mae']:.2f} liters/day")
         print(f"   - RMSE: {metrics['rmse']:.2f} liters/day")
         print(f"   - MAPE: {metrics['mape']:.2f}%")
         
@@ -449,7 +475,7 @@ async def train_model(file: UploadFile = File(... )):
         return JSONResponse(content={
             "success": True,
             "message": "Model trained successfully",
-            "data_type":  data_type,
+            "data_type": data_type,
             "data_points": len(df_daily),
             "metrics": metrics,
             "forecast_summary": {
@@ -457,7 +483,7 @@ async def train_model(file: UploadFile = File(... )):
                 "weekly_predictions": len(output['weekly']),
                 "monthly_predictions": len(output['monthly'])
             },
-            "data": output
+            **output  # Return full forecast data
         })
         
     except ValueError as e:
@@ -473,13 +499,13 @@ async def train_model(file: UploadFile = File(... )):
 # RUN SERVER
 # ============================================================================
 
-if __name__ == "__main__":  
+if __name__ == "__main__":
     import uvicorn
     print("\n" + "="*60)
     print("🚀 Starting Water Meter Training Server...")
     print("="*60)
     print("📍 Server URL: http://localhost:5000")
-    print("📍 API Docs:    http://localhost:5000/docs")
-    print("📍 Health:     http://localhost:5000/health")
+    print("📍 API Docs: http://localhost:5000/docs")
+    print("📍 Health: http://localhost:5000/health")
     print("="*60 + "\n")
     uvicorn.run(app, host="0.0.0.0", port=5000, log_level="info")
